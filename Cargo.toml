@@ -54,6 +54,7 @@ clap = { version = "4", features = ["derive"] }
 simplelog = "0.12.1"
 # html2text = "0.2.1"
 regex = "1.10.3"
+betlang = "0.1.1"
 # Syntax highlighting with bat's bundled grammars and themes.
 # By default, two-face selects Oniguruma as Syntect's regex engine.
 two-face = "0.5.3"

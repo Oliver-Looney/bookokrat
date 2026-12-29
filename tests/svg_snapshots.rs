@@ -1273,7 +1273,7 @@ fn test_code_syntax_highlighting_svg() {
 <pre data-language="rust">/* This comment
    spans two lines. */
 let name = "Rust";</pre>
-<p>No language</p>
+<p>Inferred Python</p>
 <pre><code>def double(n):
     return n * 2</code></pre>
 <p>Unknown language</p>

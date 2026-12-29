@@ -1,4 +1,4 @@
-//! Syntax highlighting for code blocks with an explicit language.
+//! Syntax highlighting for declared and inferred code block languages.
 
 use std::{ops::Range, sync::LazyLock};
 
@@ -53,14 +53,28 @@ fn token_color(r: u8, g: u8, b: u8, true_color: bool) -> Color {
     }
 }
 
+/// A generic listing may contain prose or output. Require a majority prediction
+/// before asking Syntect to highlight it.
+fn detect_language(lines: &[&str]) -> Option<&'static str> {
+    const MIN_CONFIDENCE: f32 = 0.5;
+
+    // Repeated labels and word lists in <pre> can score highly as code.
+    let source = lines.join("\n");
+    if !source.bytes().any(|byte| byte.is_ascii_punctuation()) {
+        return None;
+    }
+    let prediction = betlang::detect(source);
+    let (confidence, language) = prediction.top_languages().next()?;
+    (confidence >= MIN_CONFIDENCE).then_some(language.slug())
+}
+
 /// Highlight lines before wrapping so multiline tokens retain their color.
-/// Returns `None` for missing or unknown labels, oversized blocks and parse errors.
+/// Returns `None` for uncertain predictions, unknown labels, oversized blocks and parse errors.
 pub(crate) fn highlight_block(
     lines: &[&str],
     language: Option<&str>,
     background: (u8, u8, u8),
 ) -> Option<Vec<Vec<HighlightedToken>>> {
-    let language = language?.trim();
     let mut block_bytes = 0;
     for line in lines {
         block_bytes += line.len() + NEWLINE_BYTES;
@@ -68,6 +82,11 @@ pub(crate) fn highlight_block(
             return None;
         }
     }
+    // Some EPUBs use data-type="programlisting" to describe the block's role.
+    let language = match language.unwrap_or_default().trim() {
+        "" | "programlisting" => detect_language(lines)?,
+        label => label,
+    };
     let syntax = SYNTAXES.find_syntax_by_token(language)?;
     let true_color = supports_true_color();
     let highlighter = highlighter_for_background(background);
@@ -155,16 +174,27 @@ mod tests {
     }
 
     #[test]
-    fn leaves_plain_text_and_unknown_or_excessive_input_alone() {
-        let code = ["fn main() {", "    println!(\"hello\");", "}"];
-        for hint in [
-            None,
-            Some(""),
-            Some("programlisting"),
-            Some("made-up-language"),
-        ] {
-            assert!(highlight_block(&code, hint, DARK_BACKGROUND).is_none());
+    fn infers_unlabelled_listings_but_respects_explicit_languages() {
+        let lines = ["def double(n):", "    return n * 2"];
+        let python = highlight_block(&lines, Some("python"), DARK_BACKGROUND).unwrap();
+        for label in [None, Some(" "), Some("programlisting")] {
+            assert_eq!(
+                highlight_block(&lines, label, DARK_BACKGROUND).unwrap(),
+                python
+            );
         }
+        assert!(highlight_block(&lines, Some("made-up-language"), DARK_BACKGROUND).is_none());
+        assert_ne!(
+            highlight_block(&lines, Some("rust"), DARK_BACKGROUND).unwrap(),
+            python
+        );
+    }
+
+    #[test]
+    fn leaves_plain_text_and_unknown_or_excessive_input_alone() {
+        assert!(highlight_block(&["L0000", "L0001"], None, DARK_BACKGROUND).is_none());
+        assert!(highlight_block(&[";"], None, DARK_BACKGROUND).is_none());
+        assert!(highlight_block(&["Hello, world!"], None, DARK_BACKGROUND).is_none());
         let blank = highlight_block(&[""], Some("rs"), DARK_BACKGROUND).unwrap();
         assert!(blank[0].is_empty());
 
