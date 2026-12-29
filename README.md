@@ -7,7 +7,7 @@ https://github.com/user-attachments/assets/0ebe61c6-4629-4bde-8bd4-50feb9a424a3
 ## Highlights
 
 - EPUB, PDF, and DJVU support in one TUI app
-- Syntax highlighting for EPUB and HTML code blocks labelled with a language, such as `<pre><code class="language-rust">`
+- Syntax highlighting with offline language detection for EPUB, HTML, PDF, and DJVU
 - Split layout: library/TOC on the left, reader on the right
 - Fast PDF/DJVU pipeline with Kitty SHM image transfer in supported terminals
 - Search, bookmarks, jump list history, reading stats
@@ -15,6 +15,12 @@ https://github.com/user-attachments/assets/0ebe61c6-4629-4bde-8bd4-50feb9a424a3
 - Image rendering, link handling, and external viewer handoff
 - Theme selection, adjustable margins, zen mode
 - Vim-style keybindings and normal mode
+
+## Syntax highlighting
+
+Bookokrat uses the language specified by an EPUB or HTML code block, such as `<pre><code class="language-rust">`. For unlabelled blocks, [betlang](https://crates.io/crates/betlang) estimates the language locally. Short snippets can be misidentified. Low-confidence predictions and unsupported languages keep their plain styling.
+
+In themed PDF and DJVU views, Bookokrat looks for consecutive monospaced lines in the text layer and recolors the original glyphs. Image-only scans have no text to detect. Press `I` to switch to the original page colors.
 
 ## Install
 
