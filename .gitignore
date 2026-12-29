@@ -34,6 +34,7 @@ flamegraph.svg
 .agentastic/
 result/
 *.djvu
+!tests/testdata/syntax/listing.djvu
 tldr-cache/
 
 # change-report artifacts

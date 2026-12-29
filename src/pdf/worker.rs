@@ -617,7 +617,7 @@ pub fn render_page(
 
     let (pixels, channels) = pixmap_to_pixels(&pixmap, params.transparent)?;
 
-    Ok(PageData {
+    let mut data = PageData {
         img_data: ImageData {
             pixels,
             width_px: pixmap.width(),
@@ -635,7 +635,11 @@ pub fn render_page(
         line_bounds,
         link_rects,
         page_height_px: spec.output_height,
-    })
+    };
+    if themed_rendering {
+        super::code_highlighting::highlight(&mut data.img_data, &data.line_bounds, params);
+    }
+    Ok(data)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1487,7 +1491,7 @@ fn render_djvu_page(
     };
     let actual_scale = (actual_scale_x + actual_scale_y) * 0.5;
 
-    Ok(PageData {
+    let mut data = PageData {
         img_data: ImageData {
             pixels,
             width_px,
@@ -1510,7 +1514,11 @@ fn render_djvu_page(
         ),
         link_rects: Vec::new(),
         page_height_px: height_px as f32,
-    })
+    };
+    if themed_rendering {
+        super::code_highlighting::highlight(&mut data.img_data, &data.line_bounds, params);
+    }
+    Ok(data)
 }
 
 fn render_djvu_page_rgb(
@@ -1838,6 +1846,96 @@ mod tests {
 
     fn plain_pdf() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/testdata/vhs_links.pdf")
+    }
+
+    fn original_colors() -> super::RenderParams {
+        super::RenderParams {
+            area: ratatui::layout::Rect::new(0, 0, 40, 20),
+            cell_size: crate::pdf::CellSize::new(8, 16),
+            scale: 1.0,
+            black: -1,
+            white: -1,
+            transparent: false,
+            invert_images: false,
+        }
+    }
+
+    #[test]
+    fn pdf_highlighting_changes_only_listing_ink_in_themed_mode() {
+        // Standard PDF fonts avoid a dependency on the host's installed fonts.
+        let mut pdf = mupdf::pdf::PdfDocument::new();
+        pdf.new_page((200, 160)).unwrap();
+        let mut page = pdf.find_page(0).unwrap();
+        let fonts = pdf
+            .new_object_from_str(
+                "<< /Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Courier >> >> >>",
+            )
+            .unwrap();
+        page.dict_put("Resources", fonts).unwrap();
+        let mut stream = pdf.add_object(&pdf.new_dict().unwrap()).unwrap();
+        stream.write_stream_string(
+            "BT /F 12 Tf 10 136 Td (Chapter one) Tj 0 -60 Td (def double(n):) Tj 0 -15 Td (return n + n) Tj ET",
+        ).unwrap();
+        page.dict_put("Contents", stream).unwrap();
+
+        let mut params = original_colors();
+        let original = super::render_page(&pdf, 0, &params).unwrap();
+        params.black = 0xffffff;
+        params.white = 0;
+        let themed = super::render_page(&pdf, 0, &params).unwrap();
+        assert_eq!(themed.line_bounds.len(), 3);
+        assert_eq!(original.line_bounds.len(), themed.line_bounds.len());
+        assert_eq!(original.img_data.width_px, themed.img_data.width_px);
+        let split = (themed.line_bounds[1].y0 as usize - 4) * themed.img_data.width_px as usize * 3;
+        assert_eq!(
+            original.img_data.pixels[..split],
+            themed.img_data.pixels[..split]
+        );
+        let colored = |p: &[u8]| p[0] != p[1];
+        assert!(!original.img_data.pixels.chunks_exact(3).any(colored));
+        assert!(themed.img_data.pixels[split..].chunks_exact(3).any(colored));
+    }
+
+    #[test]
+    fn djvu_word_boxes_position_the_code_colors() {
+        // A synthetic 112x40 bitmap with a DjVuLibre TXTz word layer.
+        let doc = rdjvu::Document::from_bytes(
+            include_bytes!("../../tests/testdata/syntax/listing.djvu").to_vec(),
+        )
+        .unwrap();
+        let mut params = original_colors();
+        params.black = 0xffffff;
+        params.white = 0;
+        let page = super::render_djvu_page(&doc, 0, &params).unwrap();
+        let lines: Vec<String> = page
+            .line_bounds
+            .iter()
+            .map(|line| line.chars.iter().map(|ch| ch.c).collect())
+            .collect();
+        assert_eq!(lines, ["def double(n):", "return n * 2"]);
+        let image = page.img_data;
+        assert_eq!(image.width_px, 112);
+        // The first glyph is black ink in the original bitmap. Its neighbor is paper.
+        let pixel = |x: usize, y: usize| &image.pixels[(y * 112 + x) * 3..(y * 112 + x + 1) * 3];
+        assert_ne!(pixel(14, 8)[0], pixel(14, 8)[1]);
+        assert_eq!(pixel(13, 8), [255; 3]);
+    }
+
+    #[test]
+    fn djvu_without_a_text_layer_preserves_page_tint() {
+        // A blank 64x64 DjVu page with just its INFO chunk.
+        let djvu = rdjvu::Document::from_bytes(
+            b"AT&TFORM\0\0\0\x16DJVUINFO\0\0\0\x0a\0@\0@\x18\0\x2c\x01\x16\x01".to_vec(),
+        )
+        .unwrap();
+        let mut params = original_colors();
+        let blank = super::render_djvu_page(&djvu, 0, &params).unwrap();
+        assert_eq!(&blank.img_data.pixels[..3], &[255; 3]);
+        params.black = 0x123456;
+        params.white = 0xffffff;
+        let tinted = super::render_djvu_page(&djvu, 0, &params).unwrap();
+        assert_eq!(&tinted.img_data.pixels[..3], &[0x12, 0x34, 0x56]);
+        assert!(tinted.line_bounds.is_empty());
     }
 
     #[test]

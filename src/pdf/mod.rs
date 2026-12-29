@@ -4,6 +4,7 @@
 //! with worker pools for background rendering and caching.
 
 mod cache;
+mod code_highlighting;
 mod converter;
 pub mod kittyv2;
 mod normal_mode;
