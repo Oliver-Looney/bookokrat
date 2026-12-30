@@ -1398,6 +1398,7 @@ impl App {
             self.pdf_conversion_rx = None;
             self.pdf_pending_display = None;
             self.pdf_document_path = None;
+            self.book_search = None;
             self.clear_synctex_state();
         }
 
@@ -6011,6 +6012,7 @@ impl App {
                         self.pdf_conversion_rx = None;
                         self.pdf_pending_display = None;
                         self.pdf_document_path = None;
+                        self.book_search = None;
                         self.clear_synctex_state();
                         // Clear current book path since the PDF is no longer available
                         self.navigation_panel.current_book_path = None;
@@ -7548,51 +7550,45 @@ impl App {
         self.text_reader.handle_terminal_resize();
     }
 
-    /// Initialize search engine for PDF/DJVU documents
-    /// This extracts text from all pages and indexes them for search
     #[cfg(feature = "pdf")]
-    fn initialize_pdf_search_engine(&mut self) {
-        let Some(ref doc_path) = self.pdf_document_path else {
-            error!("Cannot initialize PDF search - no document path");
-            return;
-        };
-
-        info!("Initializing PDF search engine for {doc_path:?}");
-
-        let pages = if crate::pdf::is_djvu_path(doc_path) {
-            self.extract_djvu_search_pages(doc_path)
-        } else {
-            self.extract_pdf_search_pages(doc_path)
-        };
-
-        info!("PDF search indexed {} pages", pages.len());
-
-        let mut search_engine = SearchEngine::new();
-        search_engine.process_pdf_pages(pages);
-
-        self.book_search = Some(BookSearch::new(search_engine));
+    fn start_pdf_search(path: PathBuf) -> BookSearch {
+        let (sender, receiver) = flume::bounded(1);
+        // Each book owns its receiver. Dropping it cancels extraction between
+        // pages and prevents late results from reaching a different book.
+        std::thread::spawn(move || {
+            let cancelled = || sender.is_disconnected();
+            let pages = if crate::pdf::is_djvu_path(&path) {
+                Self::extract_djvu_search_pages(&path, cancelled)
+            } else {
+                Self::extract_pdf_search_pages(&path, cancelled)
+            };
+            if !cancelled() {
+                let _ = sender.send(pages.map(|pages| {
+                    let mut engine = SearchEngine::new();
+                    engine.process_pdf_pages(pages);
+                    engine
+                }));
+            }
+        });
+        BookSearch::indexing(receiver)
     }
 
     #[cfg(feature = "pdf")]
     fn extract_pdf_search_pages(
-        &self,
         doc_path: &std::path::Path,
-    ) -> Vec<(usize, Vec<SearchLine>)> {
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Vec<(usize, Vec<SearchLine>)>, String> {
         use mupdf::TextPageFlags;
         use mupdf::text_page::TextBlockType;
 
-        let doc = match crate::pdf::open_document(doc_path) {
-            Ok(d) => d,
-            Err(e) => {
-                error!("Failed to open PDF document for search: {e}");
-                return Vec::new();
-            }
-        };
-
-        let page_count = doc.page_count().unwrap_or(0) as usize;
+        let doc = crate::pdf::open_document(doc_path).map_err(|e| e.to_string())?;
+        let page_count = doc.page_count().map_err(|e| e.to_string())? as usize;
         let mut pages = Vec::with_capacity(page_count);
 
         for page_num in 0..page_count {
+            if cancelled() {
+                break;
+            }
             let Ok(page) = doc.load_page(page_num as i32) else {
                 continue;
             };
@@ -7627,26 +7623,22 @@ impl App {
             pages.push((page_num, lines));
         }
 
-        pages
+        Ok(pages)
     }
 
     #[cfg(feature = "pdf")]
     fn extract_djvu_search_pages(
-        &self,
         doc_path: &std::path::Path,
-    ) -> Vec<(usize, Vec<SearchLine>)> {
-        let doc = match rdjvu::Document::open(doc_path) {
-            Ok(d) => d,
-            Err(e) => {
-                error!("Failed to open DJVU document for search: {e}");
-                return Vec::new();
-            }
-        };
-
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Vec<(usize, Vec<SearchLine>)>, String> {
+        let doc = rdjvu::Document::open(doc_path).map_err(|e| e.to_string())?;
         let page_count = doc.page_count();
         let mut pages = Vec::with_capacity(page_count);
 
         for page_num in 0..page_count {
+            if cancelled() {
+                break;
+            }
             let Ok(page) = doc.page(page_num) else {
                 continue;
             };
@@ -7697,14 +7689,14 @@ impl App {
             pages.push((page_num, lines));
         }
 
-        pages
+        Ok(pages)
     }
 
     fn open_book_search(&mut self, clear_input: bool) {
         // For PDF, lazily initialize the search engine when first requested
         #[cfg(feature = "pdf")]
         if self.pdf_reader.is_some() && self.book_search.is_none() {
-            self.initialize_pdf_search_engine();
+            self.book_search = self.pdf_document_path.clone().map(Self::start_pdf_search);
         }
 
         if let Some(ref mut book_search) = self.book_search {
@@ -8074,6 +8066,10 @@ impl App {
             );
         }
 
+        self.book_search = None;
+        if self.focused_panel == FocusedPanel::Popup(PopupWindow::BookSearch) {
+            self.open_book_search(true);
+        }
         self.refresh_synctex_state(&doc_path, false);
     }
 
@@ -9129,6 +9125,14 @@ where
             last_tick = std::time::Instant::now();
         }
 
+        // Check after input as well as idle ticks so a ready index can serve Enter immediately.
+        #[cfg(feature = "pdf")]
+        if app.focused_panel == FocusedPanel::Popup(PopupWindow::BookSearch)
+            && app.book_search.as_mut().is_some_and(BookSearch::poll_index)
+        {
+            needs_redraw = true;
+        }
+
         // Keep non-Kitty viewport commands flowing even when redraw is suppressed.
         // This prevents deadlocks where we wait for converted frames without having
         // sent the viewport update needed by the converter.
@@ -9185,6 +9189,79 @@ mod tests {
     use super::*;
     use crate::reading_history::ReadingHistoryAction;
     use crate::simple_fake_books::{FakeBookConfig, create_fake_epub_file};
+
+    #[cfg(feature = "pdf")]
+    #[test]
+    fn pdf_search_worker_delivers_a_navigable_result() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/testdata/vhs_links.pdf");
+        let mut search = App::start_pdf_search(path);
+        search.open(false);
+        let mut keys = crate::inputs::KeySeq::new();
+        for code in "internal"
+            .chars()
+            .map(KeyCode::Char)
+            .chain([KeyCode::Enter])
+        {
+            search.handle_key_event(KeyEvent::new(code, KeyModifiers::NONE), &mut keys);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !search.poll_index() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "search worker timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let jump =
+            search.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut keys);
+        let Some(BookSearchAction::JumpToPdfPage {
+            page_index,
+            line_y_bounds,
+            ..
+        }) = jump
+        else {
+            panic!("expected a PDF search result");
+        };
+        assert_eq!(page_index, 0);
+        assert!(line_y_bounds.1 > line_y_bounds.0);
+    }
+
+    #[cfg(feature = "pdf")]
+    #[test]
+    fn djvu_search_handles_a_blank_page_and_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blank.djvu");
+        // A 64x64 page containing only the INFO chunk.
+        std::fs::write(
+            &path,
+            b"AT&TFORM\0\0\0\x16DJVUINFO\0\0\0\x0a\0@\0@\x18\0\x2c\x01\x16\x01",
+        )
+        .unwrap();
+        let pages = App::extract_djvu_search_pages(&path, || false).unwrap();
+        assert_eq!(pages.len(), 1);
+        assert!(pages[0].1.is_empty());
+        assert!(
+            App::extract_djvu_search_pages(&path, || true)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[cfg(feature = "pdf")]
+    #[test]
+    fn pdf_search_checks_for_cancellation_between_pages() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/testdata/vhs_test.pdf");
+        let calls = std::cell::Cell::new(0);
+        let pages = App::extract_pdf_search_pages(&path, || {
+            calls.set(calls.get() + 1);
+            calls.get() > 1
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 2);
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].0, 0);
+    }
 
     /// Regression test for https://github.com/bugzmanov/bookokrat/issues/104
     ///

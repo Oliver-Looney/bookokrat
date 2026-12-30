@@ -35,6 +35,17 @@ enum FocusMode {
     Results,
 }
 
+enum SearchIndex {
+    Ready(SearchEngine),
+    #[cfg(feature = "pdf")]
+    Loading {
+        receiver: flume::Receiver<Result<SearchEngine, String>>,
+        submitted: bool,
+    },
+    #[cfg(feature = "pdf")]
+    Failed(String),
+}
+
 pub struct BookSearch {
     active: bool,
     search_input: String,
@@ -45,7 +56,7 @@ pub struct BookSearch {
     scroll_offset: usize,
     visible_results: usize,
 
-    search_engine: SearchEngine,
+    index: SearchIndex,
     last_search_query: String,
 
     last_input_time: Instant,
@@ -57,6 +68,45 @@ pub struct BookSearch {
 
 impl BookSearch {
     pub fn new(search_engine: SearchEngine) -> Self {
+        Self::with_index(SearchIndex::Ready(search_engine))
+    }
+
+    #[cfg(feature = "pdf")]
+    pub(crate) fn indexing(receiver: flume::Receiver<Result<SearchEngine, String>>) -> Self {
+        Self::with_index(SearchIndex::Loading {
+            receiver,
+            submitted: false,
+        })
+    }
+
+    /// Run only the latest input when the index arrives, even after a close and reopen.
+    #[cfg(feature = "pdf")]
+    pub(crate) fn poll_index(&mut self) -> bool {
+        let SearchIndex::Loading {
+            receiver,
+            submitted,
+        } = &self.index
+        else {
+            return false;
+        };
+        let submitted = *submitted;
+        self.index = match receiver.try_recv() {
+            Ok(Ok(engine)) => SearchIndex::Ready(engine),
+            Ok(Err(error)) => SearchIndex::Failed(format!("Cannot index book: {error}")),
+            Err(flume::TryRecvError::Disconnected) => {
+                SearchIndex::Failed("Indexing stopped".into())
+            }
+            Err(flume::TryRecvError::Empty) => return false,
+        };
+        self.pending_search = None;
+        self.execute_search(self.search_input.clone());
+        if submitted && !self.results.is_empty() {
+            self.focus_mode = FocusMode::Results;
+        }
+        true
+    }
+
+    fn with_index(index: SearchIndex) -> Self {
         Self {
             active: false,
             search_input: String::new(),
@@ -65,7 +115,7 @@ impl BookSearch {
             selected_result: 0,
             scroll_offset: 0,
             visible_results: 10,
-            search_engine,
+            index,
             last_search_query: String::new(),
             last_input_time: Instant::now(),
             pending_search: None,
@@ -77,6 +127,10 @@ impl BookSearch {
     pub fn open(&mut self, clear_input: bool) {
         self.active = true;
         if clear_input {
+            #[cfg(feature = "pdf")]
+            if let SearchIndex::Loading { submitted, .. } = &mut self.index {
+                *submitted = false;
+            }
             self.search_input.clear();
             self.cursor_position = 0;
             self.results.clear();
@@ -118,7 +172,11 @@ impl BookSearch {
         if query == self.last_search_query {
             return;
         }
-        self.results = self.search_engine.search_fuzzy(&query);
+        self.results = match &self.index {
+            SearchIndex::Ready(engine) => engine.search_fuzzy(&query),
+            #[cfg(feature = "pdf")]
+            _ => return,
+        };
         self.cached_results = Some(self.results.clone());
         self.last_search_query = query;
         self.selected_result = 0;
@@ -148,6 +206,11 @@ impl BookSearch {
             }
             KeyCode::Enter => {
                 if self.search_input.is_empty() {
+                    return None;
+                }
+                #[cfg(feature = "pdf")]
+                if let SearchIndex::Loading { submitted, .. } = &mut self.index {
+                    *submitted = true;
                     return None;
                 }
                 // Execute search and switch to results
@@ -318,6 +381,10 @@ impl BookSearch {
     }
 
     fn schedule_search(&mut self) {
+        #[cfg(feature = "pdf")]
+        if let SearchIndex::Loading { submitted, .. } = &mut self.index {
+            *submitted = false;
+        }
         self.last_input_time = Instant::now();
         self.pending_search = Some(self.search_input.clone());
     }
@@ -507,7 +574,14 @@ impl BookSearch {
         );
 
         if self.results.is_empty() {
-            let no_results = Paragraph::new("No results found")
+            let message = match &self.index {
+                SearchIndex::Ready(_) => "No results found",
+                #[cfg(feature = "pdf")]
+                SearchIndex::Loading { .. } => "Indexing book…",
+                #[cfg(feature = "pdf")]
+                SearchIndex::Failed(error) => error.as_str(),
+            };
+            let no_results = Paragraph::new(message)
                 .style(Style::default().fg(palette.base_03).bg(palette.base_00))
                 .alignment(Alignment::Center);
             f.render_widget(no_results, area);
@@ -783,5 +857,107 @@ impl VimNavMotions for BookSearch {
             self.selected_result = self.results.len() - 1;
             self.update_scroll();
         }
+    }
+}
+
+#[cfg(all(test, feature = "pdf"))]
+mod tests {
+    use super::*;
+    use crate::search_engine::SearchLine;
+
+    fn popup_text(search: &mut BookSearch) -> String {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        terminal
+            .draw(|f| search.render(f, f.area(), crate::theme::current_theme()))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn indexing_accepts_input_and_uses_the_latest_query_after_reopening() {
+        let (sender, receiver) = flume::bounded(1);
+        let mut search = BookSearch::indexing(receiver);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        search.open(false);
+        assert!(!search.poll_index());
+        assert!(popup_text(&mut search).contains("Indexing book"));
+        search.handle_input_key(key(KeyCode::Char('x')));
+        search.handle_input_key(key(KeyCode::Enter));
+        assert!(matches!(
+            search.handle_input_key(key(KeyCode::Esc)),
+            Some(BookSearchAction::Close)
+        ));
+        search.open(true);
+        search.handle_input_key(key(KeyCode::Char('y')));
+        let mut engine = SearchEngine::new();
+        engine.process_pdf_pages(vec![(
+            7,
+            vec![SearchLine {
+                text: "yes".into(),
+                node_index: 3,
+                y_bounds: Some((1.0, 2.0)),
+            }],
+        )]);
+        sender.send(Ok(engine)).unwrap();
+        assert!(search.poll_index());
+        assert!(!search.poll_index());
+        assert_eq!(search.results.len(), 1);
+        assert!(matches!(search.focus_mode, FocusMode::Input));
+        assert!(matches!(
+            search.results[0].target,
+            SearchResultTarget::Pdf {
+                page_index: 7,
+                line_index: 3,
+                line_y_bounds: (1.0, 2.0)
+            }
+        ));
+    }
+
+    #[test]
+    fn enter_while_loading_focuses_the_results_when_ready() {
+        let (sender, receiver) = flume::bounded(1);
+        let mut search = BookSearch::indexing(receiver);
+        search.open(false);
+        for code in [KeyCode::Char('a'), KeyCode::Enter] {
+            search.handle_input_key(KeyEvent::new(code, KeyModifiers::NONE));
+        }
+        let mut engine = SearchEngine::new();
+        engine.process_pdf_pages(vec![(
+            0,
+            vec![SearchLine {
+                text: "apple".into(),
+                node_index: 0,
+                y_bounds: None,
+            }],
+        )]);
+        sender.send(Ok(engine)).unwrap();
+        assert!(search.poll_index());
+        assert!(matches!(search.focus_mode, FocusMode::Results));
+    }
+
+    #[test]
+    fn replacing_a_book_disconnects_its_worker_and_surfaces_new_errors() {
+        let (old, receiver) = flume::bounded(1);
+        let search = BookSearch::indexing(receiver);
+        drop(search);
+        assert!(old.is_disconnected());
+
+        let (sender, receiver) = flume::bounded(1);
+        let mut search = BookSearch::indexing(receiver);
+        search.open(false);
+        sender.send(Err("unreadable".into())).unwrap();
+        assert!(search.poll_index());
+        assert!(popup_text(&mut search).contains("unreadable"));
+
+        let mut search = BookSearch::indexing(flume::bounded(1).1);
+        assert!(search.poll_index());
+        assert!(matches!(search.index, SearchIndex::Failed(_)));
     }
 }
