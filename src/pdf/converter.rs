@@ -741,8 +741,8 @@ impl ConverterEngine {
         });
         let existing_tile_cache = if dimensions_match {
             self.page_cache[page_num]
-                .as_ref()
-                .map(|cached| cached.tile_cache.clone())
+                .take()
+                .map(|cached| cached.tile_cache)
                 .unwrap_or_default()
         } else {
             self.sent_for_viewport.remove(&page_num);
@@ -2932,5 +2932,45 @@ mod tests {
             apply_row_scalar(&mut scalar_data, op);
             assert_eq!(simd_data, scalar_data, "Two pixel mismatch for op={op:?}");
         }
+    }
+
+    #[test]
+    fn replacement_keeps_tiles_only_at_the_same_size_and_scale() {
+        let mut engine = ConverterEngine::new(Picker::from_fontsize((8, 16)), 1, false, false);
+        engine.page_cache.push(None);
+        let mut data = Arc::new(PageData {
+            img_data: crate::pdf::types::ImageData {
+                pixels: vec![0, 0, 0],
+                width_px: 1,
+                height_px: 1,
+                width_cell: 1,
+                height_cell: 1,
+                channels: 3,
+            },
+            page_num: 0,
+            scale_factor: 1.0,
+            requested_scale: 1.0,
+            achieved_scale: 1.0,
+            render_area_width_cells: 1,
+            render_area_height_cells: 1,
+            line_bounds: Vec::new(),
+            link_rects: Vec::new(),
+            page_height_px: 1.0,
+        });
+        engine.update_cache_for_page(0, &data);
+        let tile = Arc::new(Protocol::ITerm2(Default::default()));
+        engine.page_cache[0]
+            .as_mut()
+            .unwrap()
+            .tile_cache
+            .insert(0, tile.clone());
+        engine.update_cache_for_page(0, &data);
+        assert!(Arc::ptr_eq(
+            &engine.page_cache[0].as_ref().unwrap().tile_cache[&0],
+            &tile
+        ));
+        Arc::make_mut(&mut data).scale_factor = 2.0;
+        engine.update_cache_for_page(0, &data);
+        assert!(engine.page_cache[0].as_ref().unwrap().tile_cache.is_empty());
     }
 }
