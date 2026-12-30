@@ -80,9 +80,11 @@ def run(binary, source):
             read(fd, None, .45)
             os.write(fd, b' f')
             popup = read(fd, b'Search Book|Enter:Search')
-            os.write(fd, b'qzxprobe')
-            typed = read(fd, b'qzxprobe')
-            return [popup, popup + typed]
+            os.write(fd, b'the')
+            typed = read(fd, b'the')
+            os.write(fd, b'\r')
+            results = read(fd, rb'\(line [0-9]+')
+            return [popup, popup + typed, popup + typed + results]
         finally:
             os.close(fd)
             try:
