@@ -83,7 +83,7 @@ impl TextSelection {
 }
 
 /// Rectangle representing a selection area on a page
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SelectionRect {
     pub page: usize,
     pub topleft_x: u32,
@@ -92,7 +92,7 @@ pub struct SelectionRect {
     pub bottomright_y: u32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct HighlightOverlay {
     pub rect: SelectionRect,
     pub rgb: crate::annotations::RgbColor,

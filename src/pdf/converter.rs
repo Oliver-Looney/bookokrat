@@ -863,16 +863,20 @@ impl ConverterEngine {
             }
             ConversionCommand::UpdateComments(new_rects) => {
                 log::trace!("UpdateComments received: {} rects", new_rects.len());
-                let old_rects = std::mem::take(&mut self.comment_rects);
-                let affected = Self::collect_affected_pages(&old_rects, &new_rects);
+                let affected = Self::changed_overlay_pages(&self.comment_rects, &new_rects);
                 self.comment_rects = new_rects;
-                self.comment_cache = self.build_comment_cache(&self.comment_rects);
+                for &page in &affected {
+                    if let Some(Some(cached)) = self.page_cache.get(page) {
+                        self.update_comment_cache_for_page(page, cached.data.scale_factor);
+                    } else {
+                        self.comment_cache.remove(&page);
+                    }
+                }
                 self.invalidate_tiles_for_pages(&affected);
                 self.reconvert_pages(&affected, sender)?;
             }
             ConversionCommand::UpdateHighlights(new_overlays) => {
-                let old = std::mem::take(&mut self.highlight_overlays);
-                let affected = Self::collect_affected_pages(&old, &new_overlays);
+                let affected = Self::changed_overlay_pages(&self.highlight_overlays, &new_overlays);
                 self.highlight_overlays = new_overlays;
                 self.invalidate_tiles_for_pages(&affected);
                 self.reconvert_pages(&affected, sender)?;
@@ -944,6 +948,31 @@ impl ConverterEngine {
         }
 
         Ok(())
+    }
+
+    /// Preserve paint order within each page, including overlapping highlights.
+    fn changed_overlay_pages<T: PageScoped + PartialEq>(old: &[T], new: &[T]) -> HashSet<usize> {
+        if old == new {
+            return HashSet::new();
+        }
+
+        fn by_page<T: PageScoped>(items: &[T]) -> HashMap<usize, Vec<&T>> {
+            let mut pages = HashMap::new();
+            for item in items {
+                pages.entry(item.page()).or_insert_with(Vec::new).push(item);
+            }
+            pages
+        }
+
+        let mut previous = by_page(old);
+        let mut changed = HashSet::new();
+        for (page, overlays) in by_page(new) {
+            if previous.remove(&page) != Some(overlays) {
+                changed.insert(page);
+            }
+        }
+        changed.extend(previous.into_keys());
+        changed
     }
 
     fn collect_affected_pages<T: PageScoped>(old: &[T], new: &[T]) -> HashSet<usize> {
@@ -1501,21 +1530,6 @@ impl ConverterEngine {
         }
 
         overlays
-    }
-
-    fn build_comment_cache(&self, rects: &[SelectionRect]) -> HashMap<usize, CommentCacheEntry> {
-        let mut cache: HashMap<usize, CommentCacheEntry> = HashMap::new();
-        for rect in rects {
-            let Some(Some(cached)) = self.page_cache.get(rect.page) else {
-                continue;
-            };
-            let rects_px = comment_rects_for_page(rects, rect.page, cached.data.scale_factor);
-            if rects_px.is_empty() {
-                continue;
-            }
-            cache.insert(rect.page, CommentCacheEntry { rects: rects_px });
-        }
-        cache
     }
 
     fn update_comment_cache_for_page(&mut self, page_num: usize, scale_factor: f32) {
@@ -2765,6 +2779,41 @@ pub fn run_conversion_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_pages_with_changed_annotations_are_invalidated() {
+        let rect = |page| SelectionRect {
+            page,
+            topleft_x: 1,
+            topleft_y: 2,
+            bottomright_x: 4,
+            bottomright_y: 5,
+        };
+        let old = [rect(1), rect(2)];
+        let changed = ConverterEngine::changed_overlay_pages;
+        assert!(changed(&old, &old).is_empty());
+        assert!(changed(&old, &[rect(2), rect(1)]).is_empty());
+        assert_eq!(changed(&old, &[rect(2), rect(3)]), HashSet::from([1, 3]));
+        assert_eq!(changed(&old, &[]), HashSet::from([1, 2]));
+        let mut edited = old.clone();
+        edited[0].topleft_x += 1;
+        assert_eq!(changed(&old, &edited), HashSet::from([1]));
+
+        let highlight = |red| HighlightOverlay {
+            rect: rect(1),
+            rgb: crate::annotations::RgbColor::new(red, 0, 0),
+            alpha: 100,
+        };
+        let old = [highlight(10), highlight(20)];
+        let changed = ConverterEngine::changed_overlay_pages;
+        assert_eq!(
+            changed(&old, &[highlight(20), highlight(10)]),
+            HashSet::from([1])
+        );
+        let mut faded = old.clone();
+        faded[1].alpha -= 1;
+        assert_eq!(changed(&old, &faded), HashSet::from([1]));
+    }
 
     #[test]
     fn decode_pixels_builds_rgba_when_channels_is_four() {
