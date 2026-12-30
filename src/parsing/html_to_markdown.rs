@@ -36,13 +36,18 @@ pub enum HtmlTitlePreference {
     HeadingsThenTitle,
 }
 
-pub fn extract_html_title(html: &str, preference: HtmlTitlePreference) -> Option<String> {
+fn parse_html(html: &str) -> RcDom {
     let preprocessed = fix_html_for_parser(html);
-    let dom = parse_document(RcDom::default(), Default::default())
+    parse_document(RcDom::default(), Default::default())
         .from_utf8()
-        .read_from(&mut preprocessed.as_bytes())
-        .ok()?;
+        .one(preprocessed.as_bytes())
+}
 
+pub fn extract_html_title(html: &str, preference: HtmlTitlePreference) -> Option<String> {
+    title_from_dom(&parse_html(html), preference)
+}
+
+fn title_from_dom(dom: &RcDom, preference: HtmlTitlePreference) -> Option<String> {
     match preference {
         HtmlTitlePreference::TitleThenH1 => extract_document_title(&dom.document)
             .or_else(|| find_first_element_text(&dom.document, &["h1"])),
@@ -54,7 +59,11 @@ pub fn extract_html_title(html: &str, preference: HtmlTitlePreference) -> Option
 }
 
 pub fn extract_chapter_title(html: &str) -> Option<String> {
-    let title = extract_html_title(html, HtmlTitlePreference::HeadingsThenTitle)?;
+    chapter_title(&parse_html(html))
+}
+
+fn chapter_title(dom: &RcDom) -> Option<String> {
+    let title = title_from_dom(dom, HtmlTitlePreference::HeadingsThenTitle)?;
     if title.len() < 100 { Some(title) } else { None }
 }
 
@@ -436,12 +445,16 @@ impl HtmlToMarkdownConverter {
     }
 
     pub fn convert(&mut self, html: &str) -> Document {
-        let preprocessed = fix_html_for_parser(html);
-        let dom = parse_document(RcDom::default(), Default::default())
-            .from_utf8()
-            .read_from(&mut preprocessed.as_bytes())
-            .unwrap();
+        self.convert_dom(&parse_html(html))
+    }
 
+    /// Share one parse between title extraction and conversion during EPUB analysis.
+    pub(crate) fn convert_chapter(&mut self, html: &str) -> (Option<String>, Document) {
+        let dom = parse_html(html);
+        (chapter_title(&dom), self.convert_dom(&dom))
+    }
+
+    fn convert_dom(&mut self, dom: &RcDom) -> Document {
         let mut document = Document::new();
         self.visit_node(&dom.document, &mut document);
         document

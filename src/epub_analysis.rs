@@ -6,7 +6,7 @@ use epub::doc::EpubDoc;
 
 use crate::dialog_anchor_migration::DialogAnchorMap;
 use crate::markdown::{Block, Document, Inline, TableCellContent, Text, TextOrInline};
-use crate::parsing::html_to_markdown::{HtmlToMarkdownConverter, extract_chapter_title};
+use crate::parsing::html_to_markdown::HtmlToMarkdownConverter;
 use crate::search_engine::SearchLine;
 
 /// The parsed form of the chapter that will be displayed immediately after
@@ -52,8 +52,8 @@ pub(crate) fn analyze_epub(
             continue;
         };
 
-        let title = extract_chapter_title(&raw_html);
-        let document = Arc::new(converter.convert(&raw_html));
+        let (title, document) = converter.convert_chapter(&raw_html);
+        let document = Arc::new(document);
         dialog_anchor_maps.push(Some(DialogAnchorMap::new(&document)));
         let node_count = if is_non_content_chapter(title.as_deref(), &raw_html) {
             0
@@ -347,6 +347,12 @@ mod tests {
         assert_eq!(initial.document.blocks.len(), analysis.node_counts[1]);
 
         let (raw_html, _) = epub.get_current_str().unwrap();
+        let expected_title = crate::parsing::html_to_markdown::extract_chapter_title(&raw_html);
+        assert_eq!(initial.title, expected_title);
+        assert_eq!(
+            analysis.search_sections[1].1,
+            expected_title.unwrap_or_else(|| "Chapter 2".into())
+        );
         let expected_document = HtmlToMarkdownConverter::new().convert(&raw_html);
         assert_eq!(*initial.document, expected_document);
 
