@@ -1,5 +1,7 @@
 use log::debug;
+use memchr::memmem::Finder;
 
+const MIN_SUBSTRING_BYTES: usize = 4;
 const MAX_RESULTS: usize = 50;
 
 /// Identifies whether a search result is from EPUB or PDF
@@ -123,46 +125,33 @@ impl SearchEngine {
             return Vec::new();
         }
 
+        let finders: Vec<_> = query_words.iter().map(Finder::new).collect();
+
         // Stable ranking keeps the earliest perfect matches ahead of all later hits.
         let mut perfect_matches = 0;
         'sections: for section in &self.sections {
             for (line_idx, line) in section.lines.iter().enumerate() {
                 let line_lower = line.text.to_lowercase();
 
-                let line_words: Vec<&str> = line_lower.split_whitespace().collect();
-
                 let mut matched_words = 0;
                 let mut all_match_positions = Vec::new();
 
-                for query_word in &query_words {
-                    let mut word_found = false;
-
-                    for line_word in &line_words {
-                        // Match if:
-                        // 1. Exact word match
-                        // 2. Line word starts with query word (prefix match)
-                        // 3. Line word contains query word (substring match for compound words)
-                        if line_word == query_word
-                            || line_word.starts_with(query_word.as_str())
-                            || (query_word.len() >= 4 && line_word.contains(query_word.as_str()))
-                        {
-                            word_found = true;
-
-                            if let Some(pos) = line_lower.find(query_word.as_str()) {
-                                for (char_pos, (byte_idx, _ch)) in
-                                    line.text.char_indices().enumerate()
-                                {
-                                    if byte_idx >= pos && byte_idx < pos + query_word.len() {
-                                        all_match_positions.push(char_pos);
-                                    }
-                                }
-                            }
-                            break;
-                        }
+                // Query terms contain no whitespace, so a substring cannot span words.
+                for (word, finder) in query_words.iter().zip(&finders) {
+                    let Some(pos) = finder.find(line_lower.as_bytes()) else {
+                        continue;
+                    };
+                    if word.len() < MIN_SUBSTRING_BYTES
+                        && !line_lower.split_whitespace().any(|w| w.starts_with(word))
+                    {
+                        continue;
                     }
 
-                    if word_found {
-                        matched_words += 1;
+                    matched_words += 1;
+                    for (char_pos, (byte_idx, _)) in line.text.char_indices().enumerate() {
+                        if byte_idx >= pos && byte_idx < pos + word.len() {
+                            all_match_positions.push(char_pos);
+                        }
                     }
                 }
 
@@ -246,25 +235,29 @@ impl SearchEngine {
 
         let mut results = Vec::new();
         let phrase_lower = phrase.to_lowercase();
+        let phrase_finder = Finder::new(&phrase_lower);
 
         for section in &self.sections {
             for (line_idx, line) in section.lines.iter().enumerate() {
                 let line_lower = line.text.to_lowercase();
 
-                let mut search_start = 0;
                 let mut match_positions_in_line = Vec::new();
 
-                while let Some(match_start) = line_lower[search_start..].find(&phrase_lower) {
-                    let absolute_start = search_start + match_start;
-
-                    let mut positions = Vec::new();
+                // Keep the original phrase width for highlights and non-overlapping matches.
+                // Lowercasing can change byte lengths, so the cursor may split a character.
+                let mut search_start = 0;
+                while search_start < line_lower.len() {
+                    let Some(offset) = phrase_finder.find(&line_lower.as_bytes()[search_start..])
+                    else {
+                        break;
+                    };
+                    let absolute_start = search_start + offset;
                     for (char_pos, (byte_idx, _ch)) in line.text.char_indices().enumerate() {
                         if byte_idx >= absolute_start && byte_idx < absolute_start + phrase.len() {
-                            positions.push(char_pos);
+                            match_positions_in_line.push(char_pos);
                         }
                     }
 
-                    match_positions_in_line.extend(positions);
                     search_start = absolute_start + phrase.len();
                 }
 
@@ -387,6 +380,37 @@ mod tests {
             text: text.into(),
             node_index,
             y_bounds: Some((5.0, 10.0)),
+        }
+    }
+
+    #[test]
+    fn short_terms_require_a_prefix_but_longer_terms_match_inside_words() {
+        let mut engine = SearchEngine::new();
+        engine.process_pdf_pages(vec![(0, vec![line("scatter", 0), line("a\tcat!", 1)])]);
+        let hits = engine.search_fuzzy("cat");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].match_positions, [2, 3, 4]);
+        let hits = engine.search_fuzzy("catt");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].match_positions, [1, 2, 3, 4]);
+        assert!(engine.search_fuzzy("missing").is_empty());
+    }
+
+    #[test]
+    fn quoted_matches_do_not_overlap() {
+        let mut engine = SearchEngine::new();
+        engine.process_pdf_pages(vec![(0, vec![line("aaaaa", 0)])]);
+        let hits = engine.search_fuzzy("\"aa\"");
+        assert_eq!(hits[0].match_positions, [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn quoted_matches_handle_changes_in_lowercase_byte_length() {
+        for (text, query, expected) in [("kkk", r#""K""#, vec![0, 1, 2]), ("İ", r#""İ""#, vec![0])]
+        {
+            let mut engine = SearchEngine::new();
+            engine.process_pdf_pages(vec![(0, vec![line(text, 0)])]);
+            assert_eq!(engine.search_fuzzy(query)[0].match_positions, expected);
         }
     }
 
