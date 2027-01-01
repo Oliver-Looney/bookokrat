@@ -177,47 +177,32 @@ pub trait SearchablePanel {
     fn get_searchable_content(&self) -> Vec<String>; // Extract searchable text
 }
 
-/// Helper function to find matches in text (case-insensitive)
+/// Find overlapping, case-insensitive matches in lowercased character coordinates.
 pub fn find_matches_in_text(query: &str, items: &[String]) -> Vec<SearchMatch> {
-    if query.is_empty() {
-        return Vec::new();
-    }
-
     let query_lower = query.to_lowercase();
+    let Some(first) = query_lower.chars().next() else {
+        return Vec::new();
+    };
+
+    let finder = memchr::memmem::Finder::new(&query_lower);
     let query_char_len = query_lower.chars().count();
+    // Advance one character from each match start to allow overlapping hits.
+    let step = first.len_utf8();
     let mut matches = Vec::new();
 
     for (index, item) in items.iter().enumerate() {
         let item_lower = item.to_lowercase();
 
-        // Build byte-to-char index mapping for proper Unicode handling
-        let byte_to_char: Vec<usize> = item_lower
-            .char_indices()
-            .map(|(byte_idx, _)| byte_idx)
-            .collect();
-
-        // Find all occurrences of the query in this item
         let mut highlight_ranges = Vec::new();
-        let mut search_start_byte = 0;
+        let mut remaining = item_lower.as_str();
+        let mut char_offset = 0;
 
-        while let Some(byte_pos) = item_lower[search_start_byte..].find(&query_lower) {
-            let actual_byte_pos = search_start_byte + byte_pos;
-
-            // Convert byte position to character position
-            let char_pos = byte_to_char
-                .iter()
-                .position(|&b| b == actual_byte_pos)
-                .unwrap_or(0);
-
-            highlight_ranges.push((char_pos, char_pos + query_char_len));
-
-            // Advance to next character boundary after match start
-            let next_char_idx = char_pos + 1;
-            search_start_byte = if next_char_idx < byte_to_char.len() {
-                byte_to_char[next_char_idx]
-            } else {
-                item_lower.len()
-            };
+        while let Some(byte_pos) = finder.find(remaining.as_bytes()) {
+            // Count only newly skipped characters. Misses need no offset map.
+            let start = char_offset + remaining[..byte_pos].chars().count();
+            highlight_ranges.push((start, start + query_char_len));
+            remaining = &remaining[byte_pos + step..];
+            char_offset = start + 1;
         }
 
         if !highlight_ranges.is_empty() {
@@ -235,6 +220,32 @@ pub fn find_matches_in_text(query: &str, items: &[String]) -> Vec<SearchMatch> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlapping_matches_use_character_offsets_in_lowercase_text() {
+        for (text, query, expected) in [
+            ("aAaA", "aa", vec![(0, 2), (1, 3), (2, 4)]),
+            ("🌍Ééé", "éé", vec![(1, 3), (2, 4)]),
+            ("e\u{301}🌍🌍", "🌍", vec![(2, 3), (3, 4)]),
+            ("İstanbul", "ST", vec![(2, 4)]),
+        ] {
+            let hits = find_matches_in_text(query, &[String::new(), text.into()]);
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].index, 1);
+            assert_eq!(hits[0].highlight_ranges, expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn punctuation_is_literal_and_matches_can_end_at_the_last_character() {
+        let lines = ["a.b".into(), "a*b*a*".into(), "A*".into()];
+        let hits = find_matches_in_text("a*", &lines);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].index, 1);
+        assert_eq!(hits[0].highlight_ranges, [(0, 2), (4, 6)]);
+        assert_eq!(hits[1].highlight_ranges, [(0, 2)]);
+        assert!(find_matches_in_text("", &lines).is_empty());
+    }
 
     #[test]
     fn test_find_matches() {
