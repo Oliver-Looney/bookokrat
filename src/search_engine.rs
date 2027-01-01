@@ -1,5 +1,7 @@
 use log::debug;
 
+const MAX_RESULTS: usize = 50;
+
 /// Identifies whether a search result is from EPUB or PDF
 #[derive(Debug, Clone)]
 pub enum SearchResultTarget {
@@ -121,7 +123,9 @@ impl SearchEngine {
             return Vec::new();
         }
 
-        for section in &self.sections {
+        // Stable ranking keeps the earliest perfect matches ahead of all later hits.
+        let mut perfect_matches = 0;
+        'sections: for section in &self.sections {
             for (line_idx, line) in section.lines.iter().enumerate() {
                 let line_lower = line.text.to_lowercase();
 
@@ -209,6 +213,12 @@ impl SearchEngine {
                         match_score: match_ratio,
                         match_positions: all_match_positions,
                     });
+                    if matched_words == query_words.len() {
+                        perfect_matches += 1;
+                        if perfect_matches == MAX_RESULTS {
+                            break 'sections;
+                        }
+                    }
                 }
             }
         }
@@ -219,7 +229,7 @@ impl SearchEngine {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
 
-        results.truncate(50);
+        results.truncate(MAX_RESULTS);
 
         debug!(
             "Word-based search for '{}' found {} results",
@@ -292,11 +302,12 @@ impl SearchEngine {
                         match_score: 1.0, // Exact match gets highest score
                         match_positions: match_positions_in_line,
                     });
+                    if results.len() == MAX_RESULTS {
+                        return results;
+                    }
                 }
             }
         }
-
-        results.truncate(50);
 
         debug!(
             "Phrase search for '{}' found {} results",
@@ -364,5 +375,66 @@ impl SearchEngine {
     /// Returns true if the search engine is in PDF mode
     pub fn is_pdf_mode(&self) -> bool {
         self.is_pdf_mode
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(text: &str, node_index: usize) -> SearchLine {
+        SearchLine {
+            text: text.into(),
+            node_index,
+            y_bounds: Some((5.0, 10.0)),
+        }
+    }
+
+    #[test]
+    fn limit_keeps_complete_lines_and_context_across_pages() {
+        for count in [0, 1, 49, 50, 51] {
+            let mut engine = SearchEngine::new();
+            engine.process_pdf_pages(
+                (0..count)
+                    .map(|page| {
+                        (
+                            page,
+                            vec![line("before", 0), line("Été, été", 1), line("after", 2)],
+                        )
+                    })
+                    .collect(),
+            );
+            for query in ["été", "\"été\""] {
+                let results = engine.search_fuzzy(query);
+                assert_eq!(results.len(), count.min(MAX_RESULTS));
+                for (page, hit) in results.iter().enumerate() {
+                    assert!(matches!(hit.target, SearchResultTarget::Pdf {
+                        page_index, line_index: 1, line_y_bounds: (5.0, 10.0)
+                    } if page_index == page));
+                    assert_eq!(hit.snippet, "Été, été");
+                    assert_eq!(hit.context_before, "before");
+                    assert_eq!(hit.context_after, "after");
+                    if query.starts_with('"') {
+                        assert_eq!(hit.match_positions, [0, 1, 2, 5, 6, 7]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn late_perfect_matches_displace_earlier_partial_matches_in_order() {
+        let mut engine = SearchEngine::new();
+        let mut lines = vec![line("one", 0); MAX_RESULTS];
+        lines.extend((0..=MAX_RESULTS).map(|i| line("one two", i)));
+        engine.process_chapters(vec![(7, "Chapter".into(), lines)]);
+        let hits = engine.search_fuzzy("one two");
+        assert_eq!(hits.len(), MAX_RESULTS);
+        for (i, hit) in hits.iter().enumerate() {
+            assert_eq!(hit.match_score, 1.0);
+            assert!(matches!(hit.target, SearchResultTarget::Epub {
+                chapter_index: 7, node_index
+            } if node_index == i));
+        }
     }
 }
