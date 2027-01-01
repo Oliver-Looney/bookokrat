@@ -388,6 +388,7 @@ dependencies = [
  "lru 0.12.5",
  "markup5ever_rcdom",
  "md5",
+ "memchr",
  "mupdf",
  "notify",
  "open",
