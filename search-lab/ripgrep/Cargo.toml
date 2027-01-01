@@ -1,0 +1,14 @@
+[package]
+name = "bookokrat-grep-probe"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+publish = false
+
+[dependencies]
+grep-searcher = "=0.1.17"
+grep-regex = "=0.1.14"
+log = "0.4"
+libc = "0.2"
+
+[workspace]
